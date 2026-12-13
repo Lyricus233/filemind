@@ -16,6 +16,7 @@ const sdk = vi.hoisted(() => ({
     loadCollection: vi.fn(),
     upsert: vi.fn(),
     search: vi.fn(),
+    hybridSearch: vi.fn(),
     query: vi.fn(),
     get: vi.fn(),
     delete: vi.fn(),
@@ -42,7 +43,13 @@ const settings = {
 };
 const fileId = '11111111-1111-4111-8111-111111111111';
 const chunkId = '22222222-2222-4222-8222-222222222222';
-const chunk = { chunkId, fileId, index: 0, vector: [1, 0, 0] };
+const chunk = {
+  chunkId,
+  fileId,
+  index: 0,
+  vector: [1, 0, 0],
+  content: '数据库索引',
+};
 
 function description() {
   return {
@@ -74,6 +81,53 @@ function description() {
           name: 'embedding',
           data_type: 'FloatVector',
           type_params: [{ key: 'dim', value: '3' }],
+        },
+      ],
+    },
+  };
+}
+
+function hybridDescription() {
+  const result = description();
+  return {
+    ...result,
+    schema: {
+      ...result.schema,
+      description: result.schema.description.replace(
+        '"schemaVersion":1',
+        '"schemaVersion":2',
+      ),
+      fields: [
+        ...result.schema.fields,
+        {
+          name: 'content',
+          data_type: 'VarChar',
+          type_params: [
+            { key: 'max_length', value: '65535' },
+            { key: 'enable_analyzer', value: 'true' },
+            {
+              key: 'analyzer_params',
+              value: JSON.stringify({
+                tokenizer: 'jieba',
+                filter: ['lowercase', 'removepunct'],
+              }),
+            },
+          ],
+        },
+        {
+          name: 'sparse_embedding',
+          data_type: 'SparseFloatVector',
+          is_function_output: true,
+          type_params: [],
+        },
+      ],
+      functions: [
+        {
+          name: 'content_bm25',
+          type: 'BM25',
+          input_field_names: ['content'],
+          output_field_names: ['sparse_embedding'],
+          params: {},
         },
       ],
     },
@@ -117,6 +171,140 @@ describe('VectorStoreService', () => {
   afterEach(async () => {
     await Promise.all(instances.map((instance) => instance.onModuleDestroy()));
     vi.useRealTimers();
+  });
+
+  it('creates the text analyzer, BM25 function and sparse index for new collections', async () => {
+    sdk.client.describeCollection.mockResolvedValue(hybridDescription());
+    await service().ensureHybridCollection();
+    expect(sdk.client.createCollection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        functions: [
+          expect.objectContaining({
+            input_field_names: ['content'],
+            output_field_names: ['sparse_embedding'],
+          }),
+        ],
+        fields: expect.arrayContaining([
+          expect.objectContaining({
+            name: 'content',
+            enable_analyzer: true,
+            analyzer_params: {
+              tokenizer: 'jieba',
+              filter: ['lowercase', 'removepunct'],
+            },
+          }),
+        ]),
+      }),
+    );
+    expect(sdk.client.createIndex).toHaveBeenCalledWith(
+      expect.objectContaining({
+        field_name: 'sparse_embedding',
+        index_type: 'SPARSE_INVERTED_INDEX',
+        metric_type: 'BM25',
+      }),
+    );
+  });
+
+  it('writes the source text with dense vectors so Milvus can generate BM25 vectors', async () => {
+    sdk.client.describeCollection.mockResolvedValue(hybridDescription());
+    await service().upsert([chunk]);
+    expect(sdk.client.upsert.mock.calls[0][0].data[0]).toEqual({
+      chunk_id: chunkId,
+      file_id: fileId,
+      chunk_index: 0,
+      embedding: [1, 0, 0],
+      content: chunk.content,
+    });
+  });
+
+  it('keeps legacy collections searchable and rejects hybrid search before sending a query', async () => {
+    const instance = service();
+    await expect(instance.search([1, 0, 0])).resolves.toEqual([]);
+    await expect(
+      instance.hybridSearch('索引', [1, 0, 0]),
+    ).rejects.toMatchObject({ code: 'schema_mismatch' });
+    expect(sdk.client.hybridSearch).not.toHaveBeenCalled();
+  });
+
+  it.each(['analyzer', 'function', 'sparse', 'content'])(
+    'rejects incompatible hybrid %s settings',
+    async (change) => {
+      const described = hybridDescription();
+      if (change === 'analyzer')
+        described.schema.fields[4].type_params[2].value =
+          '{"tokenizer":"standard"}';
+      if (change === 'function') described.schema.functions = [];
+      if (change === 'sparse')
+        described.schema.fields[5].data_type = 'FloatVector';
+      if (change === 'content')
+        described.schema.fields[4].type_params[0].value = '500';
+      sdk.client.describeCollection.mockResolvedValue(described);
+      await expect(service().ensureCollection()).rejects.toMatchObject({
+        code: 'schema_mismatch',
+      });
+      expect(sdk.client.createIndex).not.toHaveBeenCalled();
+    },
+  );
+
+  it('applies identical file filters to both ranking channels and uses RRF with bounded candidate lists', async () => {
+    sdk.client.describeCollection.mockResolvedValue(hybridDescription());
+    sdk.client.hybridSearch.mockResolvedValue({
+      status: success,
+      results: [
+        { chunk_id: chunkId, file_id: fileId, chunk_index: 0, score: 0.032 },
+      ],
+    });
+    const hiddenId = '33333333-3333-4333-8333-333333333333';
+    await expect(
+      service().hybridSearch('数据库索引', [1, 0, 0], {
+        limit: 5,
+        fileId,
+        excludeFileIds: [hiddenId],
+      }),
+    ).resolves.toEqual([{ chunkId, fileId, index: 0, score: 0.032 }]);
+    const request = sdk.client.hybridSearch.mock.calls[0][0];
+    expect(request).toMatchObject({
+      limit: 5,
+      rerank: { strategy: 'rrf', params: { k: 60 } },
+    });
+    expect(request.data.map((row: { expr: string }) => row.expr)).toEqual([
+      `file_id == "${fileId}" and file_id not in ["${hiddenId}"]`,
+      `file_id == "${fileId}" and file_id not in ["${hiddenId}"]`,
+    ]);
+    expect(request.data[0]).toMatchObject({
+      anns_field: 'embedding',
+      data: [1, 0, 0],
+      params: { metric_type: 'COSINE', topk: 50 },
+    });
+    expect(request.data[1]).toMatchObject({
+      anns_field: 'sparse_embedding',
+      data: '数据库索引',
+      params: { metric_type: 'BM25', topk: 50 },
+    });
+  });
+
+  it('rejects hybrid results outside the file scope', async () => {
+    sdk.client.describeCollection.mockResolvedValue(hybridDescription());
+    sdk.client.hybridSearch.mockResolvedValue({
+      status: success,
+      results: [
+        { chunk_id: chunkId, file_id: fileId, chunk_index: 0, score: 0.03 },
+      ],
+    });
+    await expect(
+      service().hybridSearch('索引', [1, 0, 0], { excludeFileIds: [fileId] }),
+    ).rejects.toMatchObject({ code: 'invalid_response' });
+  });
+
+  it('validates all text before the first batch is written', async () => {
+    await expect(
+      service().upsert([
+        chunk,
+        { ...chunk, chunkId: randomUUID(), content: '中'.repeat(21846) },
+      ]),
+    ).rejects.toMatchObject({ code: 'invalid_input' });
+    expect(sdk.client.upsert).not.toHaveBeenCalled();
+    expect(sdk.construct).not.toHaveBeenCalled();
   });
 
   it('does not connect or require model settings until first use', async () => {

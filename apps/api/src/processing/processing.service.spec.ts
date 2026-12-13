@@ -174,7 +174,13 @@ describe('ProcessingService', () => {
     expect(embeddings.embed).toHaveBeenCalledWith(['hello']);
     const inserted = transaction.fileChunk.createMany.mock.calls[0][0].data[0];
     expect(vectors.upsert).toHaveBeenCalledWith([
-      { chunkId: inserted.id, fileId: file.id, index: 0, vector: [1, 0, 0] },
+      {
+        chunkId: inserted.id,
+        fileId: file.id,
+        index: 0,
+        vector: [1, 0, 0],
+        content: 'hello',
+      },
     ]);
     expect(prisma.file.updateMany).toHaveBeenCalledWith(
       expect.objectContaining({

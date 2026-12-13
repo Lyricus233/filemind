@@ -7,7 +7,7 @@ import { VectorStoreError } from '../vectors/vector-store-error.js';
 import { VectorStoreService } from '../vectors/vector-store.service.js';
 import { SemanticSearchService } from './semantic-search.service.js';
 
-describe('SemanticSearchService', () => {
+describe.each(['semantic', 'hybrid'] as const)('%s retrieval', (mode) => {
   const fileId = '11111111-1111-4111-8111-111111111111';
   const chunkId = '22222222-2222-4222-8222-222222222222';
   const hiddenId = '33333333-3333-4333-8333-333333333333';
@@ -31,7 +31,15 @@ describe('SemanticSearchService', () => {
     fileChunk: { findMany: vi.fn() },
   };
   const embeddings = { embed: vi.fn() };
-  const vectors = { ensureCollection: vi.fn(), search: vi.fn() };
+  const vectors = {
+    ensureCollection: vi.fn(),
+    search: vi.fn(),
+    ensureHybridCollection: vi.fn(),
+    hybridSearch: vi.fn(),
+  };
+  const ranking = mode === 'hybrid' ? vectors.hybridSearch : vectors.search;
+  const retrieve = (query: { q: string; limit: number; fileId?: string }) =>
+    mode === 'hybrid' ? service.hybridSearch(query) : service.search(query);
   let service: SemanticSearchService;
 
   beforeEach(() => {
@@ -40,9 +48,8 @@ describe('SemanticSearchService', () => {
     prisma.file.findMany.mockResolvedValue([]);
     prisma.fileChunk.findMany.mockResolvedValue([chunk]);
     vectors.ensureCollection.mockResolvedValue(target);
-    vectors.search.mockResolvedValue([
-      { chunkId, fileId, index: 0, score: 0.9 },
-    ]);
+    vectors.ensureHybridCollection.mockResolvedValue(target);
+    ranking.mockResolvedValue([{ chunkId, fileId, index: 0, score: 0.9 }]);
     embeddings.embed.mockResolvedValue({
       model: target.model,
       dimensions: 3,
@@ -56,9 +63,9 @@ describe('SemanticSearchService', () => {
   });
 
   it('returns ranked source passages with scores rather than fabricated literal highlights', async () => {
-    await expect(service.search(query)).resolves.toMatchObject({
-      mode: 'semantic',
-      metric: 'COSINE',
+    await expect(retrieve(query)).resolves.toMatchObject({
+      mode,
+      metric: mode === 'hybrid' ? 'RRF' : 'COSINE',
       model: target.model,
       dimensions: 3,
       returned: 1,
@@ -77,21 +84,28 @@ describe('SemanticSearchService', () => {
 
   it('avoids a paid model call when no eligible indexed file exists', async () => {
     prisma.file.findFirst.mockResolvedValue(null);
-    await expect(service.search(query)).resolves.toMatchObject({
+    await expect(retrieve(query)).resolves.toMatchObject({
       items: [],
       returned: 0,
     });
     expect(embeddings.embed).not.toHaveBeenCalled();
-    expect(vectors.search).not.toHaveBeenCalled();
+    expect(ranking).not.toHaveBeenCalled();
   });
 
   it('filters failed/in-progress files inside Milvus and validates readiness again in PostgreSQL', async () => {
     prisma.file.findMany.mockResolvedValue([{ id: hiddenId }]);
-    await service.search({ ...query, fileId });
-    expect(vectors.search).toHaveBeenCalledWith([1, 0, 0], {
-      limit: 20,
-      fileId,
-      excludeFileIds: [hiddenId],
+    await retrieve({ ...query, fileId });
+    expect(ranking.mock.calls[0]).toEqual([
+      ...(mode === 'hybrid' ? [query.q] : []),
+      [1, 0, 0],
+      { limit: 20, fileId, excludeFileIds: [hiddenId] },
+    ]);
+    expect(prisma.file.findMany).toHaveBeenCalledWith({
+      where: {
+        vectorCollection: target.collection,
+        OR: [{ deletedAt: { not: null } }, { indexStatus: { not: 'READY' } }],
+      },
+      select: { id: true },
     });
     expect(prisma.fileChunk.findMany.mock.calls[0][0].where.file).toEqual({
       indexStatus: 'READY',
@@ -104,11 +118,11 @@ describe('SemanticSearchService', () => {
   it('preserves vector ranking when SQL returns chunks in a different order', async () => {
     const second = { ...chunk, id: hiddenId, index: 1 };
     prisma.fileChunk.findMany.mockResolvedValue([second, chunk]);
-    vectors.search.mockResolvedValue([
+    ranking.mockResolvedValue([
       { chunkId, fileId, index: 0, score: 0.9 },
       { chunkId: hiddenId, fileId, index: 1, score: 0.7 },
     ]);
-    const result = await service.search(query);
+    const result = await retrieve(query);
     expect(result.items.map((item) => item.chunkId)).toEqual([
       chunkId,
       hiddenId,
@@ -130,7 +144,7 @@ describe('SemanticSearchService', () => {
               },
             ],
       );
-      await expect(service.search(query)).resolves.toMatchObject({
+      await expect(retrieve(query)).resolves.toMatchObject({
         items: [],
         returned: 0,
       });
@@ -138,8 +152,8 @@ describe('SemanticSearchService', () => {
   );
 
   it('does not query source rows when the vector search is empty', async () => {
-    vectors.search.mockResolvedValue([]);
-    await expect(service.search(query)).resolves.toMatchObject({ returned: 0 });
+    ranking.mockResolvedValue([]);
+    await expect(retrieve(query)).resolves.toMatchObject({ returned: 0 });
     expect(prisma.fileChunk.findMany).not.toHaveBeenCalled();
   });
 
@@ -148,11 +162,11 @@ describe('SemanticSearchService', () => {
     new VectorStoreError('secret connection', 'unavailable', true),
   ])('returns a sanitized 503 for provider errors', async (error) => {
     embeddings.embed.mockRejectedValue(error);
-    await expect(service.search(query)).rejects.toBeInstanceOf(
+    await expect(retrieve(query)).rejects.toBeInstanceOf(
       ServiceUnavailableException,
     );
-    await expect(service.search(query)).rejects.toThrow(
-      'Semantic search is unavailable; check the embedding and vector services',
+    await expect(retrieve(query)).rejects.toThrow(
+      `${mode === 'hybrid' ? 'Hybrid' : 'Semantic'} search is unavailable; check the embedding and vector services`,
     );
   });
 
@@ -162,9 +176,34 @@ describe('SemanticSearchService', () => {
       dimensions: 3,
       vectors: [[1, 0, 0]],
     });
-    await expect(service.search(query)).rejects.toBeInstanceOf(
+    await expect(retrieve(query)).rejects.toBeInstanceOf(
       ServiceUnavailableException,
     );
-    expect(vectors.search).not.toHaveBeenCalled();
+    expect(ranking).not.toHaveBeenCalled();
   });
+
+  it.runIf(mode === 'hybrid')(
+    'explains a legacy index without spending an embedding call',
+    async () => {
+      vectors.ensureHybridCollection.mockRejectedValue(
+        new VectorStoreError('private schema details', 'schema_mismatch'),
+      );
+      await expect(service.hybridSearch(query)).rejects.toThrow(
+        'choose a new MILVUS_COLLECTION and rebuild the index',
+      );
+      expect(embeddings.embed).not.toHaveBeenCalled();
+      expect(vectors.hybridSearch).not.toHaveBeenCalled();
+    },
+  );
+
+  it.runIf(mode === 'hybrid')(
+    'reports fusion metadata without treating RRF as cosine similarity',
+    async () => {
+      await expect(service.hybridSearch(query)).resolves.toMatchObject({
+        mode: 'hybrid',
+        metric: 'RRF',
+        fusion: { k: 60, methods: ['BM25', 'COSINE'], candidateLimit: 50 },
+      });
+    },
+  );
 });

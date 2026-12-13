@@ -43,6 +43,7 @@ export async function checkVectorStore(config: ConfigService) {
       fileId: firstFile,
       index: 0,
       vector: [1, 0, 0],
+      content: '天气预报提醒出门带雨伞。',
     };
     assert.deepEqual(
       await store.upsert([
@@ -52,6 +53,7 @@ export async function checkVectorStore(config: ConfigService) {
           fileId: secondFile,
           index: 1,
           vector: [0, 1, 0],
+          content: '数据库索引能够加速查询。',
         },
       ]),
       { count: 2 },
@@ -64,6 +66,33 @@ export async function checkVectorStore(config: ConfigService) {
     const filtered = await store.search([1, 0, 0], { fileId: secondFile });
     assert.equal(filtered.length, 1);
     assert.equal(filtered[0].chunkId, secondChunk);
+
+    assertMilvusSuccess(
+      (await admin.flushSync({ collection_names: [collection] })).status,
+    );
+    const hybrid = await store.hybridSearch('数据库索引', [1, 0, 0], {
+      limit: 2,
+    });
+    assert.equal(
+      hybrid[0].chunkId,
+      secondChunk,
+      'BM25 should promote the Chinese keyword match above the dense-only winner',
+    );
+    assert.ok(Math.abs(hybrid[0].score - (1 / 61 + 1 / 62)) < 0.00001);
+    const hybridScoped = await store.hybridSearch('数据库索引', [1, 0, 0], {
+      fileId: firstFile,
+    });
+    assert.deepEqual(
+      hybridScoped.map(({ chunkId }) => chunkId),
+      [firstChunk],
+    );
+    const hybridExcluded = await store.hybridSearch('数据库索引', [1, 0, 0], {
+      excludeFileIds: [secondFile],
+    });
+    assert.deepEqual(
+      hybridExcluded.map(({ chunkId }) => chunkId),
+      [firstChunk],
+    );
 
     const reader = new VectorStoreService(config);
     const references = [
@@ -149,6 +178,7 @@ export async function checkVectorStore(config: ConfigService) {
     checks: [
       'upsert',
       'cosine-search',
+      'chinese-bm25-rrf',
       'file-filter',
       'read',
       'overwrite',

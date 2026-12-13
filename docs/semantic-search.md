@@ -4,6 +4,8 @@ The processing worker now extracts text, builds chunks, calls the configured
 embedding provider and writes vectors to Milvus. `GET /search/semantic` embeds a
 query and returns ranked source chunks from PostgreSQL.
 
+For BM25 and dense-vector fusion, see [hybrid retrieval](hybrid-search.md).
+
 ## Run locally
 
 Start PostgreSQL/Redis and Milvus from the repository root:

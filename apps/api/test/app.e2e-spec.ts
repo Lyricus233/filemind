@@ -699,6 +699,10 @@ describe('File retrieval pipeline (e2e)', () => {
       .get('/search/semantic')
       .query(query)
       .expect(400);
+    await request(app!.getHttpServer())
+      .get('/search/hybrid')
+      .query(query)
+      .expect(400);
   });
 
   it(
@@ -713,6 +717,7 @@ describe('File retrieval pipeline (e2e)', () => {
           [weatherText, [1, 0, 0]],
           [databaseText, [0, 1, 0]],
           ['rainy weather', [1, 0, 0]],
+          ['数据库索引', [1, 0, 0]],
         ]);
         embeddingStub.embed.mockImplementation(async (texts) => ({
           model: FIXTURE_MODEL,
@@ -764,6 +769,20 @@ describe('File retrieval pipeline (e2e)', () => {
       expect(metadata.body.indexStatus).toBe('READY');
       expect(metadata.body.indexedAt).toEqual(expect.any(String));
 
+      if (realVectors) {
+        const hybrid = await request(app!.getHttpServer())
+          .get('/search/hybrid')
+          .query({ q: '数据库索引', fileId: database.id, limit: 5 })
+          .expect(200);
+        expect(hybrid.body).toMatchObject({
+          mode: 'hybrid',
+          metric: 'RRF',
+          returned: 1,
+        });
+        expect(hybrid.body.items[0].file.id).toBe(database.id);
+        expect(hybrid.body.items[0].content).toBe(databaseText);
+      }
+
       await prisma!.file.update({
         where: { id: weather.id },
         data: { indexStatus: 'FAILED' },
@@ -777,6 +796,13 @@ describe('File retrieval pipeline (e2e)', () => {
           (item: { file: { id: string } }) => item.file.id === weather.id,
         ),
       ).toBe(false);
+      if (realVectors) {
+        const hybridHidden = await request(app!.getHttpServer())
+          .get('/search/hybrid')
+          .query({ q: 'rainy weather', fileId: weather.id })
+          .expect(200);
+        expect(hybridHidden.body.items).toEqual([]);
+      }
       expect((await processFile(weather.id)).state).toBe('completed');
     },
     120000,
@@ -930,6 +956,7 @@ describe('File retrieval pipeline (e2e)', () => {
             fileId: file.id,
             index: 0,
             vector: [1, 0, 0, 0, 0],
+            content: 'Historical test document',
           },
         ]);
       }

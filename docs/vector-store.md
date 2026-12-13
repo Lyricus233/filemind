@@ -5,6 +5,8 @@ search. The `VectorsModule` exports `VectorStoreService` for the indexing and se
 pipeline. The processing worker now embeds text chunks and writes their vectors.
 `GET /search/semantic` performs semantic retrieval; `GET /search` remains literal
 search. See [Semantic search](semantic-search.md) for the complete workflow.
+`GET /search/hybrid` adds BM25 and dense-vector fusion; see
+[Hybrid retrieval](hybrid-search.md) for index compatibility and rebuild steps.
 
 ## Local setup
 
@@ -63,7 +65,7 @@ pnpm run vectors:check
 ```
 
 This uses a temporary collection with synthetic three-dimensional vectors. It
-checks writes, cosine ranking, file filtering, overwriting an existing ID and
+checks writes, cosine ranking, Chinese BM25/RRF ranking, file filtering, overwriting an existing ID and
 deletion. It removes the temporary collection on completion or failure. It does
 not call a model API or access the application's file/chunk tables.
 
@@ -72,7 +74,15 @@ Expected output:
 ```json
 {
   "status": "ok",
-  "checks": ["upsert", "cosine-search", "file-filter", "read", "overwrite", "delete"],
+  "checks": [
+    "upsert",
+    "cosine-search",
+    "chinese-bm25-rrf",
+    "file-filter",
+    "read",
+    "overwrite",
+    "delete"
+  ],
   "temporaryCollectionRemoved": true
 }
 ```
@@ -130,26 +140,36 @@ reported as `reference_changed`. Repeating a successful cleanup reports
 
 ## Storage contract
 
-| Field         | Type                     | Purpose                              |
-| ------------- | ------------------------ | ------------------------------------ |
-| `chunk_id`    | VARCHAR(36), primary key | PostgreSQL chunk UUID                |
-| `file_id`     | VARCHAR(36)              | File filter and file-scoped deletion |
-| `chunk_index` | INT32                    | Chunk order within a file            |
-| `embedding`   | FLOAT_VECTOR             | Dense embedding                      |
+| Field              | Type                     | Purpose                              |
+| ------------------ | ------------------------ | ------------------------------------ |
+| `chunk_id`         | VARCHAR(36), primary key | PostgreSQL chunk UUID                |
+| `file_id`          | VARCHAR(36)              | File filter and file-scoped deletion |
+| `chunk_index`      | INT32                    | Chunk order within a file            |
+| `embedding`        | FLOAT_VECTOR             | Dense embedding                      |
+| `content`          | VARCHAR(65535), analyzed | Source text for BM25                 |
+| `sparse_embedding` | SPARSE_FLOAT_VECTOR      | Milvus-generated BM25 representation |
+
+New collections use schema version 2 with the text and sparse fields. Existing
+version 1 collections retain the first four fields and support dense retrieval.
 
 The service lazily creates/validates the collection, builds an HNSW index using
 COSINE and loads it before operations. Parallel callers share initialization.
+Version 2 also builds a BM25 sparse inverted index from Jieba-analyzed content.
 Initialization can be retried after an error. Connections close with the Nest
 module lifecycle.
 
 - `ensureCollection()` validates the configured collection and returns its model
   and dimensions.
+- `ensureHybridCollection()` also requires schema version 2 and its analyzer and
+  BM25 function; an old collection receives a rebuild instruction.
 - `upsert(chunks)` writes by chunk UUID in batches of 128. Repeating the same IDs
   updates them. Inputs are validated before the first write. Multiple batches are
   not a transaction; after a failure the caller can retry the same IDs.
 - `search(vector, { limit, fileId })` returns chunk IDs, file IDs, chunk indices and
   cosine scores, ordered by similarity. Strong consistency makes completed writes
   and deletions visible to subsequent searches. Scores are not probabilities.
+- `hybridSearch(text, vector, options)` applies the same file constraints to dense
+  and BM25 candidates and returns RRF scores with a smoothing constant of 60.
 - `deleteByFile(fileId)` removes vectors for one validated UUID. It does not delete
   PostgreSQL rows or files, and is safe to repeat.
 - `deleteFromCollection(fileId, collection)` removes a file's vectors from a tracked

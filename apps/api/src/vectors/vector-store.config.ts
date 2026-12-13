@@ -90,7 +90,7 @@ export function vectorStoreConfig(config: ConfigService) {
     dimensions,
     description: JSON.stringify({
       application: 'filemind',
-      schemaVersion: 1,
+      schemaVersion: 2,
       model,
       dimensions,
     }),

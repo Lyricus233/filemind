@@ -20,6 +20,8 @@ implemented features and remaining product capabilities.
 - Literal chunk search with match ranges and pagination.
 - Configurable remote embeddings through the OpenAI SDK; Qwen is the current model.
 - Milvus vector storage, cosine search, model/dimension checks and file filters.
+- BM25 text retrieval with Chinese segmentation and RRF dense/sparse fusion through
+  the [hybrid search API](hybrid-search.md), with legacy index compatibility.
 - Read-only audit of missing file references and untracked vector collections.
 - Targeted cleanup for confirmed orphan vectors.
 - Text indexing lifecycle and semantic search returning original source passages.
@@ -34,8 +36,8 @@ implemented features and remaining product capabilities.
 1. **More document formats:** PPTX, spreadsheets and HTML as needed. Improve
    reading order, structural chunking and table/section locations.
    Add OCR for scanned documents.
-2. **Hybrid retrieval:** BM25 and Chinese tokenization, dense/sparse fusion with RRF,
-   filename/title retrieval and reranking. Keep relevance evaluation alongside tuning.
+2. **Retrieval quality:** filename/title retrieval, reranking and representative
+   relevance evaluation. Expose hybrid search in the web workbench.
 3. **Access and API operations:** authentication, ownership/permissions, quotas and
    rate limits, API documentation and consistent error handling.
 4. **Deployment and recovery:** API/worker images, environment validation, readiness,

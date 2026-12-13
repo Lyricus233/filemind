@@ -17,6 +17,11 @@ export class SearchController {
     return this.semanticSearchService.search(query);
   }
 
+  @Get('hybrid')
+  hybrid(@Query() query: SemanticSearchQueryDto) {
+    return this.semanticSearchService.hybridSearch(query);
+  }
+
   @Get()
   search(@Query() query: SearchQueryDto) {
     return this.searchService.search(query);

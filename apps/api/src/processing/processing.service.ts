@@ -159,6 +159,7 @@ export class ProcessingService {
           fileId: id,
           index: chunk.index,
           vector: embedded.vectors[index],
+          content: chunk.content,
         })),
       );
       const published = await this.prisma.file.updateMany({

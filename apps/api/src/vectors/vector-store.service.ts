@@ -1,7 +1,20 @@
 import { Injectable, type OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { DataType, MetricType, MilvusClient } from '@zilliz/milvus2-sdk-node';
+import {
+  DataType,
+  MetricType,
+  MilvusClient,
+  RRFRanker,
+  type SearchResultData,
+} from '@zilliz/milvus2-sdk-node';
 
+import {
+  HYBRID_RRF_K,
+  HYBRID_TEXT_BYTES,
+  hasHybridSchema,
+  hybridFields,
+  hybridFunction,
+} from './hybrid-schema.js';
 import { VectorStoreError, assertMilvusSuccess } from './vector-store-error.js';
 import {
   assertCollectionName,
@@ -17,6 +30,13 @@ export interface ChunkReference {
 export interface ChunkVector extends ChunkReference {
   index: number;
   vector: readonly number[];
+  content: string;
+}
+
+export interface VectorSearchOptions {
+  limit?: number;
+  fileId?: string;
+  excludeFileIds?: readonly string[];
 }
 
 export interface VectorMatch {
@@ -44,11 +64,23 @@ export class VectorStoreService implements OnModuleDestroy {
   private settings?: ReturnType<typeof vectorStoreConfig>;
   private ready?: Promise<MilvusClient>;
   private closed = false;
+  private hybrid = false;
 
   constructor(private readonly config: ConfigService) {}
 
   async ensureCollection() {
     await this.connection();
+    return this.target();
+  }
+
+  async ensureHybridCollection() {
+    await this.connection();
+    if (!this.hybrid) {
+      throw new VectorStoreError(
+        'Hybrid search requires a new MILVUS_COLLECTION and a rebuilt index',
+        'schema_mismatch',
+      );
+    }
     return this.target();
   }
 
@@ -65,6 +97,17 @@ export class VectorStoreService implements OnModuleDestroy {
       this.validateId(chunk.chunkId);
       this.validateId(chunk.fileId);
       this.validateVector(chunk.vector);
+      if (
+        typeof chunk.content !== 'string' ||
+        !chunk.content.trim() ||
+        chunk.content.includes('\0') ||
+        Buffer.byteLength(chunk.content, 'utf8') > HYBRID_TEXT_BYTES
+      ) {
+        throw new VectorStoreError(
+          'Chunk content must be nonempty text within 65535 UTF-8 bytes',
+          'invalid_input',
+        );
+      }
       if (
         !Number.isInteger(chunk.index) ||
         chunk.index < 0 ||
@@ -91,6 +134,7 @@ export class VectorStoreService implements OnModuleDestroy {
             file_id: chunk.fileId,
             chunk_index: chunk.index,
             embedding: [...chunk.vector],
+            ...(this.hybrid ? { content: chunk.content } : {}),
           })),
         });
         assertMilvusSuccess(response.status);
@@ -111,13 +155,77 @@ export class VectorStoreService implements OnModuleDestroy {
 
   async search(
     vector: readonly number[],
-    options: {
-      limit?: number;
-      fileId?: string;
-      excludeFileIds?: readonly string[];
-    } = {},
+    options: VectorSearchOptions = {},
   ): Promise<VectorMatch[]> {
     this.validateVector(vector);
+    const { limit, filter } = this.searchOptions(options);
+
+    return this.operation(async () => {
+      const client = await this.connection();
+      const response = await client.search({
+        collection_name: this.settings!.collection,
+        anns_field: 'embedding',
+        data: [...vector],
+        limit,
+        params: { ef: Math.max(64, limit) },
+        // SDK 3.x treats numeric Strong (0) as falsy. Use the validated
+        // collection's Strong default and explicitly return its custom primary key.
+        output_fields: ['chunk_id', 'file_id', 'chunk_index'],
+        ...(filter ? { filter } : {}),
+      });
+      assertMilvusSuccess(response.status);
+      return this.searchResults(response.results, options, limit);
+    });
+  }
+
+  async hybridSearch(
+    text: string,
+    vector: readonly number[],
+    options: VectorSearchOptions = {},
+  ): Promise<VectorMatch[]> {
+    this.validateVector(vector);
+    if (
+      typeof text !== 'string' ||
+      !text.trim() ||
+      Array.from(text).length > 1000 ||
+      text.includes('\0')
+    ) {
+      throw new VectorStoreError('Invalid hybrid search text', 'invalid_input');
+    }
+    const { limit, filter } = this.searchOptions(options);
+    const candidates = Math.max(50, limit);
+    return this.operation(async () => {
+      await this.ensureHybridCollection();
+      const response = await this.client!.hybridSearch({
+        collection_name: this.settings!.collection,
+        data: [
+          {
+            anns_field: 'embedding',
+            data: [...vector],
+            params: {
+              ef: Math.max(64, candidates),
+              topk: candidates,
+              metric_type: MetricType.COSINE,
+            },
+            ...(filter ? { expr: filter } : {}),
+          },
+          {
+            anns_field: 'sparse_embedding',
+            data: text,
+            params: { topk: candidates, metric_type: MetricType.BM25 },
+            ...(filter ? { expr: filter } : {}),
+          },
+        ],
+        limit,
+        rerank: RRFRanker(HYBRID_RRF_K),
+        output_fields: ['chunk_id', 'file_id', 'chunk_index'],
+      });
+      assertMilvusSuccess(response.status);
+      return this.searchResults(response.results, options, limit);
+    });
+  }
+
+  private searchOptions(options: VectorSearchOptions) {
     const limit = options.limit ?? 20;
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) {
       throw new VectorStoreError(
@@ -134,56 +242,50 @@ export class VectorStoreService implements OnModuleDestroy {
     if (excluded.length)
       filters.push(`file_id not in ${JSON.stringify(excluded)}`);
 
-    return this.operation(async () => {
-      const client = await this.connection();
-      const response = await client.search({
-        collection_name: this.settings!.collection,
-        anns_field: 'embedding',
-        data: [...vector],
-        limit,
-        params: { ef: Math.max(64, limit) },
-        // SDK 3.x treats numeric Strong (0) as falsy. Use the validated
-        // collection's Strong default and explicitly return its custom primary key.
-        output_fields: ['chunk_id', 'file_id', 'chunk_index'],
-        ...(filters.length ? { filter: filters.join(' and ') } : {}),
-      });
-      assertMilvusSuccess(response.status);
-      const matches: VectorMatch[] = [];
-      const seen = new Set<string>();
-      for (const row of response.results) {
-        if (
-          typeof row.chunk_id !== 'string' ||
-          !UUID.test(row.chunk_id) ||
-          typeof row.file_id !== 'string' ||
-          !UUID.test(row.file_id) ||
-          !Number.isInteger(row.chunk_index) ||
-          row.chunk_index < 0 ||
-          row.chunk_index > 2147483647 ||
-          !Number.isFinite(row.score) ||
-          seen.has(row.chunk_id) ||
-          (options.fileId !== undefined && row.file_id !== options.fileId) ||
-          excluded.includes(row.file_id as string)
-        ) {
-          throw new VectorStoreError(
-            'Milvus returned an invalid search result',
-            'invalid_response',
-          );
-        }
-        seen.add(row.chunk_id);
-        matches.push({
-          chunkId: row.chunk_id as string,
-          fileId: row.file_id as string,
-          index: row.chunk_index as number,
-          score: row.score,
-        });
-      }
-      if (matches.length > limit)
+    return { limit, filter: filters.join(' and ') };
+  }
+
+  private searchResults(
+    rows: SearchResultData[],
+    options: VectorSearchOptions,
+    limit: number,
+  ) {
+    const excluded = options.excludeFileIds ?? [];
+    const matches: VectorMatch[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      if (
+        typeof row.chunk_id !== 'string' ||
+        !UUID.test(row.chunk_id) ||
+        typeof row.file_id !== 'string' ||
+        !UUID.test(row.file_id) ||
+        !Number.isInteger(row.chunk_index) ||
+        row.chunk_index < 0 ||
+        row.chunk_index > 2147483647 ||
+        !Number.isFinite(row.score) ||
+        seen.has(row.chunk_id) ||
+        (options.fileId !== undefined && row.file_id !== options.fileId) ||
+        excluded.includes(row.file_id as string)
+      ) {
         throw new VectorStoreError(
-          'Milvus exceeded the search limit',
+          'Milvus returned an invalid search result',
           'invalid_response',
         );
-      return matches;
-    });
+      }
+      seen.add(row.chunk_id);
+      matches.push({
+        chunkId: row.chunk_id as string,
+        fileId: row.file_id as string,
+        index: row.chunk_index as number,
+        score: row.score,
+      });
+    }
+    if (matches.length > limit)
+      throw new VectorStoreError(
+        'Milvus exceeded the search limit',
+        'invalid_response',
+      );
+    return matches;
   }
 
   async deleteByFile(fileId: string) {
@@ -221,7 +323,7 @@ export class VectorStoreService implements OnModuleDestroy {
     fileId,
     index,
     collection,
-  }: Omit<ChunkVector, 'vector'> & { collection: string }) {
+  }: ChunkReference & { index: number; collection: string }) {
     this.validateId(chunkId);
     this.validateId(fileId);
     return this.withExistingCollection(collection, async (client) => {
@@ -423,7 +525,7 @@ export class VectorStoreService implements OnModuleDestroy {
       !('application' in metadata) ||
       metadata.application !== 'filemind' ||
       !('schemaVersion' in metadata) ||
-      metadata.schemaVersion !== 1 ||
+      ![1, 2].includes(metadata.schemaVersion as number) ||
       !('model' in metadata) ||
       typeof metadata.model !== 'string' ||
       !metadata.model.trim() ||
@@ -518,7 +620,9 @@ export class VectorStoreService implements OnModuleDestroy {
               data_type: DataType.FloatVector,
               dim: settings.dimensions,
             },
+            ...hybridFields,
           ],
+          functions: [hybridFunction],
         });
         // Another API/worker may have created the collection concurrently.
         if (
@@ -536,6 +640,13 @@ export class VectorStoreService implements OnModuleDestroy {
       });
       assertMilvusSuccess(described.status);
       const fields = described.schema.fields;
+      const legacyDescription = JSON.stringify({
+        application: 'filemind',
+        schemaVersion: 1,
+        model: settings.model,
+        dimensions: settings.dimensions,
+      });
+      const isHybrid = described.schema.description === settings.description;
       const types = {
         chunk_id: 'VarChar',
         file_id: 'VarChar',
@@ -545,9 +656,10 @@ export class VectorStoreService implements OnModuleDestroy {
       const embedding = fields.find((field) => field.name === 'embedding');
       const primary = fields.find((field) => field.name === 'chunk_id');
       if (
-        described.schema.description !== settings.description ||
+        (!isHybrid && described.schema.description !== legacyDescription) ||
         described.consistency_level !== 'Strong' ||
-        fields.length !== 4 ||
+        fields.length !== (isHybrid ? 6 : 4) ||
+        (isHybrid && !hasHybridSchema(described.schema)) ||
         Object.entries(types).some(
           ([name, type]) =>
             !fields.some(
@@ -593,7 +705,20 @@ export class VectorStoreService implements OnModuleDestroy {
           params: { M: 16, efConstruction: 128 },
         }),
       );
+      if (isHybrid) {
+        assertMilvusSuccess(
+          await client.createIndex({
+            ...request,
+            field_name: 'sparse_embedding',
+            index_name: 'content_bm25',
+            index_type: 'SPARSE_INVERTED_INDEX',
+            metric_type: MetricType.BM25,
+            params: { inverted_index_algo: 'DAAT_MAXSCORE' },
+          }),
+        );
+      }
       await this.load(client, settings.collection);
+      this.hybrid = isHybrid;
       return client;
     } catch (error) {
       await client.closeConnection().catch(() => undefined);
